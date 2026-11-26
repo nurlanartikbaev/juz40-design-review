@@ -58,9 +58,40 @@ def main():
             if path.name != "VERSION" and path.suffix not in {".md", ".py"}:
                 sys.exit(f"Недопустимый файл в скилле: {path.relative_to(SKILL)}")
     changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8") if (SKILL / "CHANGELOG.md").exists() else ""
-    if not re.search(rf"^## {re.escape(version)}\b", changelog, re.M):
-        sys.exit(f"Добавьте раздел «## {version}» в CHANGELOG.md")
+    entry = re.search(rf"^## {re.escape(version)} · (\d{{2}}\.\d{{2}}\.\d{{4}}) · обновил (.+?)\s*$", changelog, re.M)
+    if not entry:
+        sys.exit(f"Добавьте в CHANGELOG.md запись «## {version} · ДД.ММ.ГГГГ · обновил <имя>»")
+    first = re.search(r"^## (\S+)", changelog, re.M)
+    if first.group(1) != version:
+        sys.exit("Запись новой версии должна стоять в CHANGELOG.md первой")
+    date, author = entry.groups()
+
+    # Номер, дата и автор стоят в двух местах SKILL.md, как в скилле SU10. Оба места обновляются вместе.
+    skill_md = SKILL / "SKILL.md"
+    text = skill_md.read_text(encoding="utf-8")
+    text, described = re.subn(
+        r"^description: (v\d+\.\d+\.\d+ · \d{2}\.\d{2}\.\d{4} · )?",
+        f"description: v{version} · {date} · ",
+        text, count=1, flags=re.M,
+    )
+    text, headed = re.subn(
+        r"^> \*\*Версия [^*]+\*\*",
+        f"> **Версия {version} · {date} · обновил {author}.**",
+        text, count=1, flags=re.M,
+    )
+    if not (described and headed):
+        sys.exit("В SKILL.md не найдены поле description или шапка «> **Версия …**»")
+    description = re.search(r"^description: (.*)$", text, re.M).group(1)
+    if len(description) > 1024:
+        sys.exit(f"Описание скилла длиннее 1024 символов: {len(description)}")
     VERSION_FILE.write_text(version + "\n", encoding="utf-8")
+    skill_md.write_text(text, encoding="utf-8")
+    readme = ROOT / "README.md"
+    readme.write_text(
+        re.sub(r"^> \*\*Версия [^*]+\*\*", f"> **Версия {version} · {date} · обновил {author}.**",
+               readme.read_text(encoding="utf-8"), count=1, flags=re.M),
+        encoding="utf-8",
+    )
 
     plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
     plugin["version"] = version
