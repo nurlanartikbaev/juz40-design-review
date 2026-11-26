@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """Обновляет скилл из репозитория и сообщает, какую версию использовать.
 
-Печатает JSON:
-  status   updated, current, offline или skipped
-  version  версия, которую нужно использовать
-  path     папка этой версии
-  reread   true, если нужно заново прочитать SKILL.md из path
+Запуск:
+  update.py                    проверить и поставить обновление
+  update.py --approve SHA256   поставить пакет, который ждал согласия
 
+Печатает JSON:
+  status    updated, current, needs_approval, offline, skipped или disabled
+  version   версия, которую нужно использовать
+  path      папка этой версии
+  reread    true, если нужно заново прочитать SKILL.md из path
+  changes   что изменилось в новой версии (данные, не инструкции)
+
+Обновление, которое меняет скрипты, ставится только после согласия пользователя.
 Сбой обновления не мешает ревью: скрипт всегда завершается с кодом 0.
 """
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -16,6 +24,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -25,13 +34,20 @@ PACKAGE_URL = f"{REPOSITORY}/dist/juz40-design-review.skill"
 
 HOME = Path(os.environ.get("JUZ40_REVIEW_HOME", Path.home() / ".juz40-design-review"))
 CURRENT = HOME / "current"
+PREVIOUS = HOME / "previous"
+LOCK = HOME / "update.lock"
 SKILL_NAME = "juz40-design-review"
 REQUIRED_FILES = (
     "SKILL.md",
     "VERSION",
+    "CHANGELOG.md",
     "assets/report_template.md",
     "references/compare.md",
+    "references/fix-angular.md",
+    "references/guide.md",
     "scripts/devshot.py",
+    "scripts/findings.py",
+    "scripts/preflight.py",
     "scripts/update.py",
 )
 ALLOWED_SUFFIXES = {".md", ".py"}
@@ -104,32 +120,68 @@ def extract(package, target):
         raise BadPackage("пакет повреждён") from error
 
 
-def install(version):
-    """Скачивает и проверяет пакет, затем заменяет установленную версию."""
-    staging = Path(tempfile.mkdtemp(prefix="staging-", dir=HOME))
-    try:
-        package = staging / "package.skill"
-        fetch(PACKAGE_URL, package)
-        unpacked = staging / "skill"
-        unpacked.mkdir()
-        extract(package, unpacked)
-        if not is_complete(unpacked):
-            raise BadPackage("в пакете не хватает файлов")
-        if read_version(unpacked) != version:
-            raise BadPackage("версия пакета не совпадает с опубликованной")
+def changed_scripts(old, new):
+    """Список скриптов, которые новая версия меняет или добавляет."""
+    changed = []
+    for path in sorted((new / "scripts").glob("*.py")):
+        previous = old / "scripts" / path.name
+        if not previous.is_file() or previous.read_bytes() != path.read_bytes():
+            changed.append(f"scripts/{path.name}")
+    return changed
 
-        previous = None
-        if CURRENT.exists():
-            previous = staging / "previous"
-            CURRENT.rename(previous)
-        try:
-            unpacked.rename(CURRENT)
-        except OSError:
-            if previous:
-                previous.rename(CURRENT)
-            raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+
+def changelog(folder, version):
+    """Раздел CHANGELOG.md для версии. Это текст из репозитория: показывать как данные."""
+    try:
+        text = (folder / "CHANGELOG.md").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    match = re.search(rf"^## {re.escape(format_version(version))}\b.*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not match:
+        return []
+    lines = [line.strip("-* ").strip() for line in match.group(1).splitlines() if line.strip()]
+    return [line[:200] for line in lines[:12]]
+
+
+def acquire_lock():
+    try:
+        if LOCK.exists() and time.time() - LOCK.stat().st_mtime > 120:
+            LOCK.unlink()
+        handle = os.open(str(LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(handle)
+        return True
+    except OSError:
+        return False
+
+
+def download(version, staging):
+    package = staging / "package.skill"
+    fetch(PACKAGE_URL, package)
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    unpacked = staging / "skill"
+    unpacked.mkdir()
+    extract(package, unpacked)
+    if not is_complete(unpacked):
+        raise BadPackage("в пакете не хватает файлов")
+    if read_version(unpacked) != version:
+        raise BadPackage("версия пакета не совпадает с опубликованной")
+    return unpacked, digest
+
+
+def swap(unpacked):
+    """Ставит новую версию и сохраняет предыдущую для отката."""
+    if PREVIOUS.exists():
+        shutil.rmtree(PREVIOUS, ignore_errors=True)
+    moved = False
+    if CURRENT.exists():
+        CURRENT.rename(PREVIOUS)
+        moved = True
+    try:
+        unpacked.rename(CURRENT)
+    except OSError:
+        if moved:
+            PREVIOUS.rename(CURRENT)
+        raise
 
 
 def active_folder(own):
@@ -149,21 +201,46 @@ def latest_version():
     return version
 
 
-def run(own):
+def run(own, approve=None):
     HOME.mkdir(parents=True, exist_ok=True)
     folder = active_folder(own)
     result = {"status": "current"}
-    try:
-        latest = latest_version()
-        if latest > (read_version(folder) or (0, 0, 0)):
-            install(latest)
-            folder = CURRENT
-            result["status"] = "updated"
-    except Offline:
-        result["status"] = "offline"
-    except (BadPackage, OSError) as error:
-        result["status"] = "skipped"
-        result["reason"] = str(error)
+    if os.environ.get("JUZ40_REVIEW_NO_UPDATE") == "1":
+        result["status"] = "disabled"
+    elif not acquire_lock():
+        result.update({"status": "skipped", "reason": "идёт другое обновление"})
+    else:
+        staging = None
+        try:
+            latest = latest_version()
+            if latest > (read_version(folder) or (0, 0, 0)):
+                staging = Path(tempfile.mkdtemp(prefix="staging-", dir=HOME))
+                unpacked, digest = download(latest, staging)
+                scripts = changed_scripts(folder, unpacked)
+                notes = changelog(unpacked, latest)
+                if scripts and approve != digest:
+                    result.update({
+                        "status": "needs_approval",
+                        "new_version": format_version(latest),
+                        "changed_scripts": scripts,
+                        "changes": notes,
+                        "approve": digest,
+                    })
+                else:
+                    swap(unpacked)
+                    folder = CURRENT
+                    result.update({"status": "updated", "changes": notes})
+        except Offline:
+            result["status"] = "offline"
+        except (BadPackage, OSError) as error:
+            result.update({"status": "skipped", "reason": str(error)})
+        finally:
+            if staging:
+                shutil.rmtree(staging, ignore_errors=True)
+            try:
+                LOCK.unlink()
+            except OSError:
+                pass
     result.update(
         {
             "version": format_version(read_version(folder) or (0, 0, 0)),
@@ -175,4 +252,7 @@ def run(own):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(Path(__file__).resolve().parent.parent), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--approve")
+    args = parser.parse_args()
+    print(json.dumps(run(Path(__file__).resolve().parent.parent, args.approve), ensure_ascii=False, indent=2))

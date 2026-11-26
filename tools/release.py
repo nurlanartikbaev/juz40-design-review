@@ -6,6 +6,7 @@
 """
 import json
 import re
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -48,6 +49,17 @@ def main():
     if VERSION_FILE.exists() and parse(version) <= parse(VERSION_FILE.read_text(encoding="utf-8")):
         sys.exit("Новая версия должна быть больше текущей")
     parse(version)
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True).stdout
+    if dirty.strip():
+        sys.exit("Сначала закоммитьте изменения: релиз собирается только из чистого состояния")
+    # Тот же список, что проверяет update.py: иначе сотрудники не смогут обновиться.
+    for path in SKILL.rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts and path.name != ".DS_Store":
+            if path.name != "VERSION" and path.suffix not in {".md", ".py"}:
+                sys.exit(f"Недопустимый файл в скилле: {path.relative_to(SKILL)}")
+    changelog = (SKILL / "CHANGELOG.md").read_text(encoding="utf-8") if (SKILL / "CHANGELOG.md").exists() else ""
+    if not re.search(rf"^## {re.escape(version)}\b", changelog, re.M):
+        sys.exit(f"Добавьте раздел «## {version}» в CHANGELOG.md")
     VERSION_FILE.write_text(version + "\n", encoding="utf-8")
 
     plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
